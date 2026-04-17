@@ -1,0 +1,900 @@
+// =============================================================================
+// Prisma Schema — AI E-Learning Platform
+// =============================================================================
+// This file defines the full database schema for the platform.
+// All 16 entities are modelled here, matching the design document exactly.
+//
+// Key design decisions:
+//   - cuid() primary keys for all tables (URL-safe, sortable, collision-resistant)
+//   - pg_trgm extension + tsvector column on Course for full-text search (Req 3.1)
+//   - Connection pool configured via DATABASE_URL query params (Req 11.4)
+//   - Soft-delete is handled at the application layer (no deletedAt here)
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  // Connection string comes from the environment — never hardcoded (Req 11.6).
+  // Pool settings (min 5, max 50) are applied in the Prisma client singleton
+  // at apps/api/src/lib/prisma.ts via the connection_limit URL parameter.
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// =============================================================================
+// Enumerations
+// =============================================================================
+
+/// User roles that drive RBAC across every protected API route (Req 1.10).
+enum Role {
+  LEARNER     // Default role — can enroll in and consume courses
+  INSTRUCTOR  // Can create, publish, and manage courses
+  EMPLOYER    // Can post jobs and discover talent
+  ADMIN       // Platform administrator with full access
+}
+
+/// Difficulty levels available when creating a course (Req 2.1).
+enum Difficulty {
+  BEGINNER
+  INTERMEDIATE
+  ADVANCED
+}
+
+/// Supported lesson content types (Req 2.5).
+enum ContentType {
+  VIDEO  // Uploaded video file stored in S3/R2
+  AUDIO  // Uploaded audio file stored in S3/R2
+  TEXT   // Rich-text / markdown content stored inline
+  QUIZ   // AI-generated or instructor-authored quiz
+}
+
+/// Payment transaction lifecycle states (Req 4.3–4.6).
+enum TxStatus {
+  PENDING    // Payment initiated but not yet confirmed
+  COMPLETED  // Payment confirmed; enrollment granted
+  REFUNDED   // Refund processed; enrollment revoked
+  FAILED     // Payment declined or errored
+}
+
+/// Learner progress state for a single lesson (Req 5.1–5.2).
+enum ProgressStatus {
+  IN_PROGRESS  // Lesson opened but not yet finished
+  COMPLETED    // Learner has finished the lesson
+}
+
+/// All notification types the Notification_Service can emit (Req 9.5).
+enum NotificationType {
+  NEW_FOLLOWER       // Someone followed this user
+  COURSE_ENROLLMENT  // A learner enrolled in the user's course
+  BADGE_AWARD        // This user earned a new badge
+  NEW_MESSAGE        // A new message arrived in a channel
+  AI_RECOMMENDATION  // AI engine surfaced new course recommendations
+  LEVEL_UP           // Learner crossed an XP level threshold
+}
+
+// =============================================================================
+// Models
+// =============================================================================
+
+/// Core user account — shared by Learners, Instructors, and Admins.
+/// OAuth users may have a null passwordHash; email/password users have a null
+/// oauthProvider/oauthId pair.
+model User {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id            String    @id @default(cuid())
+  email         String    @unique
+  /// bcrypt hash of the user's password (cost ≥ 12, Req 1.8).
+  /// Null for OAuth-only accounts.
+  passwordHash  String?
+  /// OAuth provider name, e.g. "google" or "github" (Req 1.1).
+  oauthProvider String?
+  /// Provider-specific user ID returned by the OAuth flow.
+  oauthId       String?
+  /// RBAC role — determines which API routes the user can access (Req 1.10).
+  role          Role      @default(LEARNER)
+  displayName   String
+  avatarUrl     String?
+  bio           String?
+  /// City set by the user for discovery and profile context.
+  city          String?
+  /// Country set by the user for discovery and profile context.
+  country       String?
+  /// Topics the learner is interested in, e.g. ["TypeScript", "Machine Learning"].
+  /// Used by the AI recommendation engine to personalise course suggestions (Req 6.2).
+  interests     String[]  @default([])
+  /// The learner's stated learning goals, e.g. ["Get a job as a backend developer"].
+  /// Surfaced during onboarding and used to calibrate AI recommendations.
+  learningGoals String[]  @default([])
+  /// Preferred UI language — one of "en" (English), "fr" (French), "sw" (Swahili).
+  /// Defaults to English. Updated via PUT /api/v1/users/me/locale (Task 33).
+  locale        String    @default("en")
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  /// Courses this user has created (only populated for INSTRUCTOR role).
+  coursesCreated  Course[]         @relation("InstructorCourses")
+  /// Courses this user is enrolled in.
+  enrollments     Enrollment[]
+  /// Gamification record — one-to-one, created on first XP award.
+  xpRecord        XPRecord?
+  /// Badges earned by this user.
+  badges          UserBadge[]
+  /// Users this user is following (outbound edges in the social graph).
+  following       Follow[]         @relation("Follower")
+  /// Users who follow this user (inbound edges in the social graph).
+  followers       Follow[]         @relation("Following")
+  /// Posts authored by this user.
+  posts           Post[]
+  /// In-app notifications delivered to this user.
+  notifications   Notification[]
+  /// Per-lesson progress records for this learner.
+  lessonProgress  LessonProgress[]
+  /// Failed-login tracking record — one-to-one, created on first failure.
+  failedLogins    FailedLogin?
+  /// Certificates earned by this learner (free unverified + paid verified).
+  certificates    Certificate[]
+  /// Direct messages sent by this user.
+  sentMessages    DirectMessage[] @relation("SentMessages")
+  /// Direct messages received by this user.
+  receivedMessages DirectMessage[] @relation("ReceivedMessages")
+}
+
+/// A course created by an Instructor.
+/// The `searchVector` column is a PostgreSQL tsvector maintained by a trigger
+/// (created in the initial migration) for full-text search (Req 3.1).
+model Course {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id           String     @id @default(cuid())
+  /// Foreign key to the Instructor who owns this course.
+  instructorId String
+  title        String
+  description  String
+  /// Broad subject category, e.g. "Web Development", "Data Science".
+  category     String
+  difficulty   Difficulty
+  // All courses are FREE to enroll in — there is no course price.
+  // certificatePrice is the fee a learner pays for a VERIFIED certificate ($10–$50).
+  // If null, no paid verified certificate is offered for this course.
+  /// Fee for a verified certificate in USD — must be $10.00–$50.00 if set (Req 2.4).
+  /// Null means no paid verified certificate is offered for this course.
+  certificatePrice Decimal? @db.Decimal(5, 2)
+  /// ISO 639-1 language code, e.g. "en", "es" (Req 3.3).
+  language     String     @default("en")
+  /// Searchable tags array, e.g. ["react", "typescript"].
+  tags         String[]
+  /// Whether the course is publicly visible and searchable (Req 2.2).
+  published    Boolean    @default(false)
+  /// PostgreSQL tsvector column for full-text search via pg_trgm (Req 3.1).
+  /// Updated by a database trigger whenever title/description/tags change.
+  /// Declared as Unsupported because Prisma has no native tsvector type.
+  searchVector Unsupported("tsvector")?
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  instructor   User         @relation("InstructorCourses", fields: [instructorId], references: [id])
+  lessons      Lesson[]
+  enrollments  Enrollment[]
+  /// Optional course-specific community channel (Req 8.7).
+  channel      Channel?
+  /// Certificates issued for this course (free unverified + paid verified).
+  certificates Certificate[]
+  /// Learner reviews for this course.
+  reviews      CourseReview[]
+  /// Final exam for this course.
+  exam         CourseExam?
+}
+
+/// A single unit of learning content within a Course.
+/// Lessons are ordered by the `order` field; reordering does not touch
+/// LessonProgress records (Req 2.7).
+model Lesson {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id          String      @id @default(cuid())
+  courseId    String
+  title       String
+  contentType ContentType
+  /// URL to the uploaded file in S3/R2 (null for TEXT lessons).
+  contentUrl  String?
+  /// Inline rich-text or markdown content (null for VIDEO/AUDIO/QUIZ lessons).
+  textContent String?
+  /// 1-based display order within the course.
+  order       Int
+  createdAt   DateTime    @default(now())
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  course   Course           @relation(fields: [courseId], references: [id])
+  progress LessonProgress[]
+  quizQuestions QuizQuestion[]
+}
+
+/// Links a Learner to a Course, granting access to its content.
+/// All courses are FREE — every enrollment is created immediately without payment (Req 4.1).
+/// Payment only applies when a learner requests a verified certificate after completing
+/// the course (see Certificate model).
+model Enrollment {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id          String    @id @default(cuid())
+  learnerId   String
+  courseId    String
+  enrolledAt  DateTime  @default(now())
+  /// Set when the learner completes all lessons in the course (Req 5.4).
+  completedAt DateTime?
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  learner     User         @relation(fields: [learnerId], references: [id])
+  course      Course       @relation(fields: [courseId], references: [id])
+  /// Certificate issued for this enrollment — null until the course is completed.
+  certificate Certificate?
+
+  /// A learner can only enroll in a given course once.
+  @@unique([learnerId, courseId])
+}
+
+/// Certificate issued to a learner upon completing a course.
+/// verified=false → free unverified PDF (auto-generated on course completion, Req 5.4)
+/// verified=true  → paid verified certificate (issued after successful payment)
+/// Raw card numbers and CVV values are NEVER stored here (Req 4.7).
+model Certificate {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id           String    @id @default(cuid())
+  learnerId    String
+  courseId     String
+  /// The enrollment this certificate is tied to — learner must have completed the course.
+  enrollmentId String    @unique
+  /// true = paid verified certificate (payment verified)
+  /// false = free unverified PDF (auto-generated on completion)
+  verified     Boolean   @default(false)
+  issuedAt     DateTime  @default(now())
+  /// Payment receipt — only present for verified (paid) certificates.
+  transaction  Transaction?
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  learner    User       @relation(fields: [learnerId], references: [id])
+  course     Course     @relation(fields: [courseId], references: [id])
+  enrollment Enrollment @relation(fields: [enrollmentId], references: [id])
+
+  /// A learner can only have one certificate per course.
+  @@unique([learnerId, courseId])
+}
+
+/// Payment receipt for a verified certificate purchase.
+/// Transactions are now for certificate purchases, NOT course enrollments.
+/// Raw card numbers and CVV values are NEVER stored here (Req 4.7).
+model Transaction {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id            String    @id @default(cuid())
+  /// References the Certificate being purchased (not the enrollment directly).
+  certificateId String    @unique
+  /// Amount charged in the transaction's currency (Req 4.5).
+  amount        Decimal   @db.Decimal(7, 2)
+  /// ISO 4217 currency code, e.g. "USD" (Req 4.5).
+  currency      String    @default("USD")
+  /// Provider transaction ID — used for reconciliation/refund workflows (Req 4.5).
+  providerTxId  String    @unique
+  status        TxStatus
+  createdAt     DateTime  @default(now())
+  /// Set when a refund is confirmed (Req 4.6).
+  refundedAt    DateTime?
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  certificate Certificate @relation(fields: [certificateId], references: [id])
+}
+
+/// Tracks a learner's progress through a single lesson.
+/// Upserted on lesson open (IN_PROGRESS) and lesson complete (COMPLETED).
+/// The `playbackPosition` field enables video resume (Req 5.3).
+model LessonProgress {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id               String         @id @default(cuid())
+  learnerId        String
+  lessonId         String
+  status           ProgressStatus @default(IN_PROGRESS)
+  /// Last known video/audio playback position in seconds (Req 5.3).
+  playbackPosition Int?
+  startedAt        DateTime       @default(now())
+  completedAt      DateTime?
+  /// Timestamp of the last auto-save checkpoint (Req 5.6).
+  lastCheckpoint   DateTime       @default(now())
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  learner User   @relation(fields: [learnerId], references: [id])
+  lesson  Lesson @relation(fields: [lessonId], references: [id])
+
+  /// A learner has exactly one progress record per lesson.
+  @@unique([learnerId, lessonId])
+}
+
+/// Gamification record — one per user, created on first XP award.
+/// Tracks total XP, current level, and daily learning streak (Req 7.1–7.5).
+model XPRecord {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id               String    @id @default(cuid())
+  userId           String    @unique
+  /// Cumulative XP earned across all actions (Req 7.1).
+  total            Int       @default(0)
+  /// Current level derived from total XP (Req 7.2).
+  level            Int       @default(1)
+  /// Number of consecutive calendar days with at least one lesson completed (Req 7.5).
+  streak           Int       @default(0)
+  /// Date of the most recent lesson completion — used for streak calculation.
+  lastActivityDate DateTime?
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  user User @relation(fields: [userId], references: [id])
+}
+
+/// Badge definition — seeded at startup, not created by users.
+/// The `criteria` JSON field describes the conditions for earning the badge
+/// (e.g. `{ "type": "course_complete", "count": 1 }`).
+model Badge {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id          String @id @default(cuid())
+  /// Human-readable badge name, e.g. "First Steps" (must be unique).
+  name        String @unique
+  description String
+  /// URL to the badge icon image in S3/R2.
+  iconUrl     String
+  /// JSON object describing the criteria for earning this badge (Req 7.4).
+  criteria    Json
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  awards UserBadge[]
+}
+
+/// Join table recording which badges a user has earned and when.
+/// The unique constraint on (userId, badgeId) enforces badge idempotence (Req 7.4).
+model UserBadge {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id        String   @id @default(cuid())
+  userId    String
+  badgeId   String
+  awardedAt DateTime @default(now())
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  user  User  @relation(fields: [userId], references: [id])
+  badge Badge @relation(fields: [badgeId], references: [id])
+
+  /// A user can only earn each badge once (Req 7.4).
+  @@unique([userId, badgeId])
+}
+
+/// Directed follow relationship in the social graph (Req 8.1).
+/// followerId → followingId means "follower follows following".
+model Follow {
+  followerId  String
+  followingId String
+  createdAt   DateTime @default(now())
+
+  /// The user who initiated the follow action.
+  follower  User @relation("Follower", fields: [followerId], references: [id])
+  /// The user being followed.
+  following User @relation("Following", fields: [followingId], references: [id])
+
+  /// Composite primary key — a user can only follow another user once.
+  @@id([followerId, followingId])
+}
+
+/// A social post authored by a user (Req 8.4).
+/// Visible to the author's followers in their Feed (Req 8.3).
+model Post {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id        String    @id @default(cuid())
+  authorId  String
+  content   String
+  /// Optional image attachment URL in S3/R2 (max 5 MB, Req 8.4).
+  imageUrl  String?
+  createdAt DateTime  @default(now())
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  author    User       @relation(fields: [authorId], references: [id])
+  comments  Comment[]
+  reactions Reaction[]
+}
+
+/// A comment on a Post (Req 8.6).
+model Comment {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id        String   @id @default(cuid())
+  postId    String
+  authorId  String
+  content   String
+  createdAt DateTime @default(now())
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  post Post @relation(fields: [postId], references: [id])
+}
+
+/// An emoji reaction on a Post (Req 8.6).
+/// Composite primary key prevents a user from reacting to the same post twice
+/// with the same emoji.
+model Reaction {
+  postId    String
+  userId    String
+  /// Emoji character or shortcode, e.g. "👍" or ":thumbsup:".
+  emoji     String
+  createdAt DateTime @default(now())
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  post Post @relation(fields: [postId], references: [id])
+
+  /// A user can only place one reaction per post (one emoji per user per post).
+  @@id([postId, userId])
+}
+
+/// A real-time chat channel (Req 8.7, 9.1–9.3).
+/// Course-specific channels are linked to a Course via courseId.
+/// General community channels have a null courseId.
+model Channel {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id        String    @id @default(cuid())
+  /// If set, this channel is the community channel for the linked course.
+  /// Access is restricted to enrolled learners (Req 8.7).
+  courseId  String?   @unique
+  name      String
+  createdAt DateTime  @default(now())
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  course   Course?   @relation(fields: [courseId], references: [id])
+  messages Message[]
+}
+
+/// A single chat message persisted to the database (Req 9.3).
+/// Messages are retained for 30 days (enforced at the application layer).
+model Message {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id        String   @id @default(cuid())
+  channelId String
+  senderId  String
+  content   String
+  createdAt DateTime @default(now())
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  channel Channel @relation(fields: [channelId], references: [id])
+}
+
+/// In-app notification delivered to a user (Req 9.4–9.6).
+/// Unread notifications are queued and delivered on reconnect (Req 9.4).
+model Notification {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id        String           @id @default(cuid())
+  userId    String
+  type      NotificationType
+  /// Flexible JSON payload — structure varies by notification type.
+  /// e.g. for NEW_FOLLOWER: { "followerId": "...", "followerName": "..." }
+  payload   Json
+  /// Whether the user has read this notification (Req 9.6).
+  read      Boolean          @default(false)
+  createdAt DateTime         @default(now())
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  user User @relation(fields: [userId], references: [id])
+}
+
+/// A direct message (DM) sent from one user to another (Req 10.x — Task 28).
+/// Messages are persisted for offline delivery: if the recipient is offline,
+/// they receive the message when they next open their DM inbox.
+/// Real-time delivery is handled via Socket.IO `dm:new` events.
+model DirectMessage {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id          String   @id @default(cuid())
+  /// The user who sent this message.
+  senderId    String
+  /// The user who should receive this message.
+  recipientId String
+  /// The text content of the message.
+  content     String
+  /// Whether the recipient has read this message (default: unread).
+  read        Boolean  @default(false)
+  createdAt   DateTime @default(now())
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  /// The sender — relation name "SentMessages" to disambiguate from recipient.
+  sender    User @relation("SentMessages",     fields: [senderId],    references: [id])
+  /// The recipient — relation name "ReceivedMessages".
+  recipient User @relation("ReceivedMessages", fields: [recipientId], references: [id])
+
+  // ── Indexes ───────────────────────────────────────────────────────────────
+  /// Composite index on (senderId, recipientId) speeds up conversation thread
+  /// queries which filter by both parties.
+  @@index([senderId, recipientId])
+  /// Index on recipientId alone speeds up inbox queries (all messages to a user).
+  @@index([recipientId])
+}
+
+// =============================================================================
+// Task 29 — User locale preference (Task 33)
+// =============================================================================
+// NOTE: The `locale` field is added to the User model below via a migration.
+// It is declared here as a comment because Prisma requires schema changes to
+// be applied via migrations. The field is added in migration 20240106000000.
+
+// =============================================================================
+// Task 31 — Study Rooms
+// =============================================================================
+
+/// A collaborative study room where multiple learners can work together.
+/// Rooms can be linked to a specific course or be general-purpose.
+/// Real-time communication is handled via Socket.IO `room:*` events.
+model StudyRoom {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id          String    @id @default(cuid())
+  /// Display name for the room (e.g. "React Study Group")
+  name        String
+  /// Optional description of the room's purpose
+  description String?
+  /// Optional link to a specific course this room is focused on
+  courseId    String?
+  /// The user who created the room (host)
+  hostId      String
+  /// Whether the room is currently active (accepting new participants)
+  isActive    Boolean   @default(true)
+  /// Maximum number of participants allowed (default: 10)
+  maxParticipants Int   @default(10)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  /// All participants who have joined this room (including past participants)
+  participants StudyRoomParticipant[]
+}
+
+/// Tracks a user's participation in a study room.
+/// A user can join and leave multiple times — each join creates a new record.
+model StudyRoomParticipant {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id         String    @id @default(cuid())
+  roomId     String
+  userId     String
+  /// Timestamp when the user joined the room
+  joinedAt   DateTime  @default(now())
+  /// Timestamp when the user left the room (null if still in the room)
+  leftAt     DateTime?
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  room StudyRoom @relation(fields: [roomId], references: [id])
+
+  // ── Indexes ───────────────────────────────────────────────────────────────
+  /// Index for fast lookup of all participants in a room
+  @@index([roomId])
+  /// Index for fast lookup of all rooms a user has joined
+  @@index([userId])
+}
+
+// =============================================================================
+// Task 32 — Discount Codes and Bundles
+// =============================================================================
+
+/// A discount code that can be applied to certificate purchases or bundle purchases.
+/// Codes can be percentage-based or fixed-amount discounts.
+model DiscountCode {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id          String    @id @default(cuid())
+  /// The code string the learner enters (e.g. "SAVE20") — must be unique
+  code        String    @unique
+  /// Discount percentage (0–100) — mutually exclusive with fixedAmount
+  percentage  Int?
+  /// Fixed discount amount in USD — mutually exclusive with percentage
+  fixedAmount Decimal?  @db.Decimal(7, 2)
+  /// Maximum number of times this code can be used (null = unlimited)
+  maxUses     Int?
+  /// Number of times this code has been used so far
+  usedCount   Int       @default(0)
+  /// Whether this code is currently active
+  isActive    Boolean   @default(true)
+  /// Optional expiry date — null means the code never expires
+  expiresAt   DateTime?
+  createdAt   DateTime  @default(now())
+}
+
+/// A bundle of courses sold at a reduced combined price.
+/// Learners who purchase a bundle get enrolled in all courses in the bundle.
+model Bundle {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id          String    @id @default(cuid())
+  /// Display name for the bundle (e.g. "Full-Stack Developer Pack")
+  name        String
+  description String
+  /// The discounted price for the entire bundle in USD
+  price       Decimal   @db.Decimal(7, 2)
+  /// Array of course IDs included in this bundle
+  courseIds   String[]
+  /// Whether this bundle is currently available for purchase
+  isActive    Boolean   @default(true)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+}
+
+// =============================================================================
+// Task 34 — Learning Pathways
+// =============================================================================
+
+/// A structured learning pathway (career track) consisting of milestone courses.
+/// Examples: "Become a Web Developer", "Start Freelancing"
+model Pathway {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id             String    @id @default(cuid())
+  title          String
+  description    String
+  /// URL-friendly slug for the pathway (e.g. "become-a-web-developer")
+  slug           String    @unique
+  /// Ordered list of milestone courses: [{ courseId, order, title }]
+  milestones     Json
+  /// Estimated total hours to complete the pathway
+  estimatedHours Int       @default(0)
+  createdAt      DateTime  @default(now())
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  enrollments PathwayEnrollment[]
+}
+
+/// Tracks a learner's enrollment and progress through a pathway.
+model PathwayEnrollment {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id               String    @id @default(cuid())
+  learnerId        String
+  pathwayId        String
+  /// Index of the current milestone (0-based)
+  currentMilestone Int       @default(0)
+  /// Set when the learner completes all milestones in the pathway
+  completedAt      DateTime?
+  enrolledAt       DateTime  @default(now())
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  pathway Pathway @relation(fields: [pathwayId], references: [id])
+
+  /// A learner can only enroll in a given pathway once
+  @@unique([learnerId, pathwayId])
+  @@index([learnerId])
+}
+
+// =============================================================================
+// Task 35 — Projects and Peer Reviews
+// =============================================================================
+
+/// Represents a project submission by a learner for a specific course.
+/// Projects can receive AI-generated feedback and peer reviews.
+enum ProjectStatus {
+  SUBMITTED  // Project has been submitted, awaiting review
+  REVIEWED   // Project has been reviewed (by AI and/or peers)
+}
+
+/// A project submitted by a learner as part of a course.
+model Project {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id            String        @id @default(cuid())
+  courseId      String
+  learnerId     String
+  title         String
+  description   String
+  /// URL to the submitted project (GitHub repo, deployed app, etc.)
+  submissionUrl String
+  status        ProjectStatus @default(SUBMITTED)
+  /// AI-generated score (0–100) from OpenAI feedback
+  aiScore       Int?
+  /// AI-generated structured feedback text
+  aiFeedback    String?
+  /// Average score from peer reviews (0–5)
+  peerScore     Float?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  reviews PeerReview[]
+
+  @@index([learnerId])
+  @@index([courseId])
+}
+
+/// A peer review submitted by an enrolled learner for another learner's project.
+model PeerReview {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id         String   @id @default(cuid())
+  projectId  String
+  reviewerId String
+  /// Rating from 1 to 5
+  rating     Int
+  /// Written feedback from the reviewer
+  feedback   String
+  createdAt  DateTime @default(now())
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  project Project @relation(fields: [projectId], references: [id])
+
+  /// A reviewer can only review a project once
+  @@unique([projectId, reviewerId])
+}
+
+// =============================================================================
+// Task 36 — Job Board
+// =============================================================================
+
+/// Employment type for job postings
+enum JobType {
+  REMOTE
+  ONSITE
+  HYBRID
+  FULL_TIME
+  PART_TIME
+  CONTRACT
+  INTERNSHIP
+  FREELANCE
+}
+
+/// Status of a job application
+enum ApplicationStatus {
+  PENDING
+  REVIEWED
+  ACCEPTED
+  REJECTED
+}
+
+/// A job posting created by an employer (INSTRUCTOR or ADMIN role).
+model JobPosting {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id          String   @id @default(cuid())
+  /// The user who created this job posting (must be INSTRUCTOR or ADMIN)
+  employerId  String
+  title       String
+  description String
+  /// Required skills for the position (e.g. ["React", "TypeScript"])
+  skills      String[]
+  /// Salary range as a string (e.g. "$80k–$120k")
+  salaryRange String?
+  /// Location (city, country, or "Remote")
+  location    String?
+  type        JobType  @default(REMOTE)
+  /// Whether this posting is currently accepting applications
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  applications JobApplication[]
+
+  @@index([employerId])
+}
+
+/// A job application submitted by a learner.
+model JobApplication {
+  // ── Identity ──────────────────────────────────────────────────────────────
+  id          String            @id @default(cuid())
+  jobId       String
+  applicantId String
+  /// Optional cover letter text
+  coverLetter String?
+  status      ApplicationStatus @default(PENDING)
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  job JobPosting @relation(fields: [jobId], references: [id])
+
+  /// A learner can only apply to a job once
+  @@unique([jobId, applicantId])
+  @@index([applicantId])
+}
+
+/// Tracks consecutive failed login attempts per user account (Req 1.5–1.6).
+/// One record per user — created on first failure, reset on successful login.
+model FailedLogin {
+  /// Uses userId as the primary key (one record per user).
+  userId      String    @id
+  /// Number of consecutive failed attempts in the current window.
+  count       Int       @default(0)
+  /// If set, the account is locked until this timestamp (Req 1.6).
+  lockedUntil DateTime?
+  updatedAt   DateTime  @updatedAt
+
+  // ── Relations ─────────────────────────────────────────────────────────────
+  user User @relation(fields: [userId], references: [id])
+}
+
+// =============================================================================
+// Course Reviews — Task 7
+// =============================================================================
+
+/// A star rating + written review left by an enrolled learner for a course.
+model CourseReview {
+  id         String   @id @default(cuid())
+  courseId   String
+  learnerId  String
+  /// Star rating 1–5
+  rating     Int
+  /// Optional written review text
+  body       String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  course  Course @relation(fields: [courseId], references: [id])
+
+  /// One review per learner per course
+  @@unique([courseId, learnerId])
+  @@index([courseId])
+}
+
+// =============================================================================
+// Quiz & Exam System
+// =============================================================================
+
+/// A practice quiz question attached to a lesson
+model QuizQuestion {
+  id            String   @id @default(cuid())
+  lessonId      String
+  question      String
+  options       String[]
+  correctIndex  Int
+  explanation   String
+  topic         String
+  order         Int      @default(0)
+  createdAt     DateTime @default(now())
+
+  lesson  Lesson         @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+  answers QuizAttempt[]
+
+  @@index([lessonId])
+}
+
+/// A learner's answer to a quiz question
+model QuizAttempt {
+  id            String   @id @default(cuid())
+  learnerId     String
+  questionId    String
+  selectedIndex Int
+  isCorrect     Boolean
+  createdAt     DateTime @default(now())
+
+  question QuizQuestion @relation(fields: [questionId], references: [id], onDelete: Cascade)
+
+  @@index([learnerId, questionId])
+}
+
+/// A final exam for a course
+model CourseExam {
+  id        String   @id @default(cuid())
+  courseId  String   @unique
+  title     String   @default("Final Exam")
+  passMark  Int      @default(70)
+  createdAt DateTime @default(now())
+
+  course    Course        @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  questions ExamQuestion[]
+  attempts  ExamAttempt[]
+}
+
+/// A question in a final exam
+model ExamQuestion {
+  id           String   @id @default(cuid())
+  examId       String
+  question     String
+  options      String[]
+  correctIndex Int
+  explanation  String
+  topic        String
+  order        Int      @default(0)
+  createdAt    DateTime @default(now())
+
+  exam CourseExam @relation(fields: [examId], references: [id], onDelete: Cascade)
+
+  @@index([examId])
+}
+
+/// A learner's exam attempt (unlimited retries, 24h cooldown after fail)
+model ExamAttempt {
+  id         String   @id @default(cuid())
+  learnerId  String
+  examId     String
+  score      Int
+  passed     Boolean
+  answers    Json
+  feedback   Json
+  attemptNum Int      @default(1)
+  createdAt  DateTime @default(now())
+
+  exam CourseExam @relation(fields: [examId], references: [id], onDelete: Cascade)
+
+  @@index([learnerId, examId])
+}

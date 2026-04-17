@@ -1,0 +1,50 @@
+{
+  // Next.js 14 TypeScript configuration.
+  // Extends the root base config and adds React/Next.js-specific settings.
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    // Next.js requires bundler module resolution for App Router
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": [
+      "ES2022",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    // JSX transform — React 18 uses the new automatic runtime
+    "jsx": "preserve",
+    // Allow importing .js extensions (Next.js convention)
+    "allowJs": true,
+    // Next.js path aliases
+    "paths": {
+      "@/*": [
+        "./src/*"
+      ]
+    },
+    // Next.js plugin for IDE support
+    "plugins": [
+      {
+        "name": "next"
+      }
+    ],
+    "types": [
+      "vitest/globals"
+    ],
+    // Incremental compilation for faster builds
+    "incremental": true,
+    "tsBuildInfoFile": ".next/cache/tsconfig.tsbuildinfo",
+    "noEmit": true,
+    "isolatedModules": true
+  },
+  "include": [
+    "next-env.d.ts",
+    "**/*.ts",
+    "**/*.tsx",
+    ".next/types/**/*.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "coverage"
+  ]
+}

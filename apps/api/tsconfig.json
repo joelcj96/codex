@@ -1,0 +1,17 @@
+{
+  // Extends the root base config with API-specific settings
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "../../",
+    "outDir": "dist",
+    // Node.js path aliases for cleaner imports
+    "paths": {
+      "@/*": ["./src/*"],
+      // Map @elearning/shared directly to the TypeScript source so tsx
+      // can resolve and transform it without needing a compiled build.
+      "@elearning/shared": ["../../packages/shared/src/index.ts"]
+    }
+  },
+  "include": ["src/**/*", "../../packages/shared/src/**/*"],
+  "exclude": ["node_modules", "dist", "**/*.test.ts", "**/*.spec.ts"]
+}

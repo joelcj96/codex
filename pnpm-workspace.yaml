@@ -1,0 +1,6 @@
+# pnpm workspace configuration (for pnpm users)
+# If using npm >= 7, the "workspaces" field in package.json is used instead.
+# Both npm workspaces and pnpm workspaces are supported.
+packages:
+  - "apps/*"
+  - "packages/*"

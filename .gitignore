@@ -1,0 +1,42 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+.next/
+out/
+
+# Environment files — never commit secrets
+.env
+.env.local
+.env.*.local
+
+# Test coverage reports
+coverage/
+
+# TypeScript build info cache
+*.tsbuildinfo
+
+# Editor directories
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Prisma generated client (regenerated on install)
+apps/api/src/generated/
+
+# Logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# Local downloaded course materials
+React JS Masterclass Zero To Job Ready With 10 Projects/
+
+# Playwright artifacts
+test-results/
+playwright-report/
