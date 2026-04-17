@@ -33,6 +33,15 @@ interface CourseLessonItem {
   completed: boolean;
 }
 
+interface ExamAccessStatus {
+  hasExam: boolean;
+  eligible: boolean;
+  completedLessons: number;
+  totalLessons: number;
+  remainingLessons: number;
+  lockedReason: string | null;
+}
+
 const CHECKPOINT_INTERVAL_MS = 30_000;
 
 // ─── Completion celebration overlay ──────────────────────────────────────────
@@ -96,6 +105,7 @@ export default function LessonPage() {
   const [error, setError] = useState<string | null>(null);
   const [isCompleted, setIsCompleted] = useState(false);
   const [courseLessons, setCourseLessons] = useState<CourseLessonItem[]>([]);
+  const [examStatus, setExamStatus] = useState<ExamAccessStatus | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [celebration, setCelebration] = useState(false);
   const [youtubeVideoId, setYoutubeVideoId] = useState<string | null>(null);
@@ -159,6 +169,16 @@ export default function LessonPage() {
     catch { /* ignore */ }
   }, [lessonId]);
 
+  const loadExamStatus = useCallback(async (courseId?: string) => {
+    if (!courseId) return;
+    try {
+      const res = await api.get<any>(`/quiz/course/${courseId}/exam/status`);
+      setExamStatus(res?.data ?? res);
+    } catch {
+      setExamStatus(null);
+    }
+  }, []);
+
   useEffect(() => {
     if (!lesson) return;
     checkpointTimerRef.current = setInterval(saveCheckpoint, CHECKPOINT_INTERVAL_MS);
@@ -167,6 +187,11 @@ export default function LessonPage() {
       saveCheckpoint();
     };
   }, [lesson, saveCheckpoint]);
+
+  useEffect(() => {
+    if (!lesson?.courseId || !isAuthenticated) return;
+    void loadExamStatus(lesson.courseId);
+  }, [lesson?.courseId, isAuthenticated, loadExamStatus]);
 
   const handleProgress = useCallback((t: number) => { currentTimeRef.current = t; }, []);
 
@@ -203,10 +228,11 @@ export default function LessonPage() {
       setIsCompleted(true);
       setCourseLessons(prev => prev.map(l => l.id === lessonId ? { ...l, completed: true } : l));
       setCelebration(true);
+      void loadExamStatus(lesson.courseId);
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) setIsCompleted(true);
     }
-  }, [isCompleted, lessonId, lesson]);
+  }, [isCompleted, lessonId, lesson, loadExamStatus]);
 
   const goToNext = useCallback(() => {
     if (!lesson || courseLessons.length === 0) return;
@@ -252,6 +278,12 @@ export default function LessonPage() {
   // Progress: count completed lessons
   const completedCount = sortedLessons.filter(l => l.completed).length;
   const progressPct = sortedLessons.length > 0 ? Math.round((completedCount / sortedLessons.length) * 100) : 0;
+  const canTakeExam = Boolean(examStatus?.hasExam && examStatus.eligible);
+  const examActionLabel = !examStatus
+    ? 'Checking final exam status...'
+    : !examStatus.hasExam
+      ? 'No final exam available yet'
+      : examStatus.lockedReason ?? 'Complete the course to unlock the final exam.';
 
   // ─── Sidebar ───────────────────────────────────────────────────────────────
 
@@ -313,12 +345,22 @@ export default function LessonPage() {
         <div style={{ padding: '12px 16px 4px', marginTop: 4, borderTop: '1px solid rgba(255,255,255,0.05)' }}>
           <span style={{ fontSize: 9, fontWeight: 700, color: 'rgba(255,255,255,0.35)', textTransform: 'uppercase', letterSpacing: '0.08em' }}>Final Exam</span>
         </div>
-        <Link href={`/courses/${lesson.courseId}/exam`}
-          style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '9px 16px', textDecoration: 'none' }}>
-          <span style={{ fontSize: 13 }}>🎓</span>
-          <span style={{ fontSize: 12, color: 'rgba(255,255,255,0.7)' }}>Final Exam</span>
-          <span style={{ marginLeft: 'auto', fontSize: 9, color: '#8b5cf6', background: 'rgba(139,92,246,0.12)', borderRadius: 4, padding: '1px 5px' }}>80%</span>
-        </Link>
+        {canTakeExam ? (
+          <Link href={`/courses/${lesson.courseId}/exam`}
+            style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '9px 16px', textDecoration: 'none' }}>
+            <span style={{ fontSize: 13 }}>🎓</span>
+            <span style={{ fontSize: 12, color: 'rgba(255,255,255,0.7)' }}>Final Exam</span>
+            <span style={{ marginLeft: 'auto', fontSize: 9, color: '#8b5cf6', background: 'rgba(139,92,246,0.12)', borderRadius: 4, padding: '1px 5px' }}>80%</span>
+          </Link>
+        ) : (
+          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, padding: '9px 16px', opacity: 0.75 }}>
+            <span style={{ fontSize: 13 }}>🔒</span>
+            <div style={{ minWidth: 0 }}>
+              <span style={{ display: 'block', fontSize: 12, color: 'rgba(255,255,255,0.6)' }}>Final Exam</span>
+              <span style={{ display: 'block', fontSize: 10, color: 'rgba(255,255,255,0.35)', lineHeight: 1.4 }}>{examActionLabel}</span>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -497,10 +539,16 @@ export default function LessonPage() {
                 </button>
               )
             ) : (
-              <Link href={`/courses/${lesson.courseId}/exam`}
-                style={{ flex: 2, padding: '13px', borderRadius: 12, background: 'linear-gradient(135deg, rgba(139,92,246,0.25), rgba(0,245,255,0.15))', border: '1px solid rgba(139,92,246,0.4)', color: '#8b5cf6', fontSize: 14, fontWeight: 700, textDecoration: 'none', textAlign: 'center', display: 'block' }}>
-                🎓 Take Final Exam
-              </Link>
+              canTakeExam ? (
+                <Link href={`/courses/${lesson.courseId}/exam`}
+                  style={{ flex: 2, padding: '13px', borderRadius: 12, background: 'linear-gradient(135deg, rgba(139,92,246,0.25), rgba(0,245,255,0.15))', border: '1px solid rgba(139,92,246,0.4)', color: '#8b5cf6', fontSize: 14, fontWeight: 700, textDecoration: 'none', textAlign: 'center', display: 'block' }}>
+                  🎓 Take Final Exam
+                </Link>
+              ) : (
+                <div style={{ flex: 2, padding: '13px', borderRadius: 12, background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.08)', color: 'rgba(255,255,255,0.35)', fontSize: 13, textAlign: 'center' }}>
+                  {examActionLabel}
+                </div>
+              )
             )}
           </div>
         </div>

@@ -12,6 +12,16 @@ import LoadingSkeleton from '@/components/LoadingSkeleton';
 type Lesson = { id: string; title: string; order: number; contentType: string; durationMinutes: number | null };
 type CourseDetail = { id: string; title: string; description: string; category: string; difficulty: string; certificatePrice: number | null; instructorId: string; tags: string[]; language: string; thumbnailUrl: string | null; instructor?: { id: string; displayName: string }; instructorName?: string; lessons?: Lesson[]; modules?: Array<{ id: string; title: string; order: number; lessons: Lesson[] }> };
 type Review = { id: string; learnerId: string; rating: number; body?: string | null; createdAt: string; reviewer?: { displayName: string; avatarUrl?: string | null } | null };
+type ExamAccessStatus = {
+  hasExam: boolean;
+  enrolled: boolean;
+  eligible: boolean;
+  canStart: boolean;
+  completedLessons: number;
+  totalLessons: number;
+  remainingLessons: number;
+  lockedReason: string | null;
+};
 
 const DIFFICULTY_COLOR: Record<string, string> = {
   BEGINNER: '#10b981',
@@ -48,6 +58,7 @@ export default function CourseDetailPage() {
   const [resumeLessonId, setResumeLessonId] = useState<string | null>(null);
   const [courseCompleted, setCourseCompleted] = useState(false);
   const [enrollMessage, setEnrollMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [examStatus, setExamStatus] = useState<ExamAccessStatus | null>(null);
 
   const [reviews, setReviews] = useState<Review[]>([]);
   const [avgRating, setAvgRating] = useState<number | null>(null);
@@ -90,10 +101,24 @@ export default function CourseDetailPage() {
         if (d?.enrolled) {
           setIsEnrolled(true);
           if (d?.nextLessonId) setResumeLessonId(d.nextLessonId);
-          if (d?.completionPct === 100 || d?.completedAt) setCourseCompleted(true);
+          setCourseCompleted(Boolean(d?.completionPct === 100 || d?.completedAt));
         }
       })
       .catch(() => {});
+  }, [courseId, isAuthenticated]);
+
+  useEffect(() => {
+    if (!courseId || !isAuthenticated) return;
+    let cancelled = false;
+    api.get<any>(`/quiz/course/${courseId}/exam/status`)
+      .then((res) => {
+        const d = res?.data ?? res;
+        if (!cancelled) setExamStatus(d);
+      })
+      .catch(() => {
+        if (!cancelled) setExamStatus(null);
+      });
+    return () => { cancelled = true; };
   }, [courseId, isAuthenticated]);
 
   useEffect(() => {
@@ -171,6 +196,19 @@ export default function CourseDetailPage() {
   const firstLesson = allLessons[0];
   // Use resume lesson (last incomplete) if available, otherwise start from first
   const startLessonId = resumeLessonId ?? firstLesson?.id;
+  const examReady = Boolean(isEnrolled && examStatus?.hasExam && examStatus.eligible);
+  const examSubtitle = !isAuthenticated
+    ? 'Sign in, enroll, and complete every lesson to unlock the final exam.'
+    : !isEnrolled
+      ? 'Enroll to unlock the final exam.'
+      : examStatus === null
+        ? 'Checking final exam requirements...'
+        : !examStatus.hasExam
+          ? 'This course does not have a final exam yet.'
+          : examStatus.lockedReason ?? 'Complete the course to unlock the final exam.';
+  const examProgressText = examStatus && examStatus.totalLessons > 0
+    ? `${examStatus.completedLessons}/${examStatus.totalLessons} lessons completed`
+    : '20 questions · 30 min · 80% pass mark';
 
   return (
     <div className="mx-auto max-w-3xl">
@@ -273,18 +311,35 @@ export default function CourseDetailPage() {
 
       {/* Final Exam */}
       <div className="mb-6">
-        <Link href={`/courses/${courseId}/exam`}
-          className="flex w-full items-center justify-between rounded-xl px-5 py-4 text-sm font-semibold text-white transition-all hover:opacity-90"
-          style={{ background: 'linear-gradient(135deg, rgba(139,92,246,0.2), rgba(0,245,255,0.15))', border: '1px solid rgba(139,92,246,0.4)' }}>
-          <span className="flex items-center gap-3">
-            <span style={{ fontSize: 22 }}>🎓</span>
-            <span>
-              <span className="block text-white/90">Final Exam</span>
-              <span className="block text-xs font-normal text-white/40">20 questions · 30 min · 80% pass mark</span>
+        {examReady ? (
+          <Link href={`/courses/${courseId}/exam`}
+            className="flex w-full items-center justify-between rounded-xl px-5 py-4 text-sm font-semibold text-white transition-all hover:opacity-90"
+            style={{ background: 'linear-gradient(135deg, rgba(139,92,246,0.2), rgba(0,245,255,0.15))', border: '1px solid rgba(139,92,246,0.4)' }}>
+            <span className="flex items-center gap-3">
+              <span style={{ fontSize: 22 }}>🎓</span>
+              <span>
+                <span className="block text-white/90">Final Exam</span>
+                <span className="block text-xs font-normal text-white/40">20 questions · 30 min · 80% pass mark</span>
+              </span>
             </span>
-          </span>
-          <span className="text-white/40">→</span>
-        </Link>
+            <span className="text-white/40">→</span>
+          </Link>
+        ) : (
+          <div className="flex w-full items-center justify-between rounded-xl px-5 py-4 text-sm"
+            style={{ background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(255,255,255,0.08)' }}>
+            <span className="flex items-center gap-3">
+              <span style={{ fontSize: 22 }}>🔒</span>
+              <span>
+                <span className="block font-semibold text-white/80">Final Exam</span>
+                <span className="block text-xs font-normal text-white/45">{examStatus?.eligible === false ? examProgressText : examSubtitle}</span>
+                {examStatus?.eligible === false && (
+                  <span className="block text-xs font-normal text-white/35">{examSubtitle}</span>
+                )}
+              </span>
+            </span>
+            <span className="text-white/25">Locked</span>
+          </div>
+        )}
       </div>
 
       {/* Lesson list — flat, no modules */}

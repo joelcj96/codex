@@ -25,6 +25,25 @@ When creating the Vercel project:
 5. Install Command: `npm install`.
 6. Output Directory: leave blank.
 
+If Vercel is left at the repository root, it will run the monorepo root build and try to compile `apps/api`. That is the wrong deployment target for this project.
+
+### Fix For The Error You Just Saw
+
+If your Vercel log contains `@elearning/api` or `tsc --project tsconfig.json`, the project is building from the repository root instead of `apps/web`.
+
+Fix it in Vercel:
+
+1. Open the Vercel project.
+2. Go to Settings > Build and Deployment.
+3. Change Root Directory to `apps/web`.
+4. Confirm Framework Preset is `Next.js`.
+5. Leave Build Command as `npm run build`.
+6. Redeploy.
+
+Local verification from the repository root:
+
+- `npm run build:web`
+
 ## Required Frontend Environment Variables
 
 Set these in Vercel for the `apps/web` project:

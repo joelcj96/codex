@@ -78,6 +78,22 @@ let _io: Server | undefined;
  */
 const userSockets = new Map<string, Set<string>>();
 
+function getAllowedOrigins(): string[] {
+  const rawOrigins = [
+    process.env['CORS_ORIGINS'] ?? '',
+    process.env['NEXT_PUBLIC_APP_URL'] ?? '',
+  ];
+
+  return Array.from(
+    new Set(
+      rawOrigins
+        .flatMap((value) => value.split(','))
+        .map((value) => value.trim())
+        .filter(Boolean),
+    ),
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Initialisation
 // ---------------------------------------------------------------------------
@@ -93,10 +109,10 @@ const userSockets = new Map<string, Set<string>>();
  */
 export function initSocketIO(httpServer: HttpServer): Server {
   // Determine allowed CORS origin — mirrors the Express CORS config in app.ts
-  const allowedOrigin = process.env['NEXT_PUBLIC_APP_URL'];
+  const allowedOrigins = getAllowedOrigins();
   const corsOrigin =
-    process.env['NODE_ENV'] === 'production' && allowedOrigin
-      ? allowedOrigin
+    process.env['NODE_ENV'] === 'production' && allowedOrigins.length > 0
+      ? allowedOrigins
       : true; // Allow all origins in development/test
 
   _io = new Server(httpServer, {

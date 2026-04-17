@@ -57,6 +57,22 @@ import { configurePassport } from './middleware/passport.js';
 import apiV1Router from './routes/index.js';
 import { logger } from './lib/logger.js';
 
+function getAllowedOrigins(): string[] {
+  const rawOrigins = [
+    process.env['CORS_ORIGINS'] ?? '',
+    process.env['NEXT_PUBLIC_APP_URL'] ?? '',
+  ];
+
+  return Array.from(
+    new Set(
+      rawOrigins
+        .flatMap((value) => value.split(','))
+        .map((value) => value.trim())
+        .filter(Boolean),
+    ),
+  );
+}
+
 /**
  * Creates and returns a fully configured Express application.
  *
@@ -89,11 +105,18 @@ export function createApp(): Express {
   // -------------------------------------------------------------------------
   // In production, restrict to the configured frontend origin.
   // In development/test, allow all origins for convenience.
-  const allowedOrigin = process.env['NEXT_PUBLIC_APP_URL'];
+  const allowedOrigins = getAllowedOrigins();
   const corsOptions: cors.CorsOptions =
-    process.env['NODE_ENV'] === 'production' && allowedOrigin
+    process.env['NODE_ENV'] === 'production' && allowedOrigins.length > 0
       ? {
-          origin: allowedOrigin,
+          origin: (origin, callback) => {
+            if (!origin || allowedOrigins.includes(origin)) {
+              callback(null, true);
+              return;
+            }
+
+            callback(new Error(`Origin ${origin} is not allowed by CORS`));
+          },
           credentials: true, // Allow cookies (refresh token httpOnly cookie)
           methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
           allowedHeaders: ['Content-Type', 'Authorization', 'x-correlation-id'],

@@ -8,7 +8,7 @@
 
 import { useState, useEffect, useCallback } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import api from '@/lib/api';
+import api, { ApiError } from '@/lib/api';
 import { usePopup } from '@/contexts/PopupContext';
 
 interface ExamQuestion {
@@ -21,11 +21,18 @@ interface ExamQuestion {
 
 interface ExamStatus {
   hasExam: boolean;
+  enrolled: boolean;
+  eligible: boolean;
+  canStart: boolean;
   passed: boolean;
   totalAttempts: number;
   bestScore: number | null;
   cooldownMinutes: number;
   canRetake: boolean;
+  completedLessons: number;
+  totalLessons: number;
+  remainingLessons: number;
+  lockedReason: string | null;
 }
 
 interface ExamResult {
@@ -85,9 +92,14 @@ export default function ExamPage() {
       setCurrentQ(0);
       setResult(null);
       setTimeLeft(30 * 60); // 30 minutes
-    } catch (err: any) {
-      if (err?.status === 429) {
-        notify('Cooldown active', 'warning', err?.body?.message ?? 'Please wait before retaking.');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 429) {
+        const body = typeof err.body === 'object' && err.body !== null ? err.body as { message?: string } : null;
+        notify('Cooldown active', 'warning', body?.message ?? 'Please wait before retaking.');
+      } else if (err instanceof ApiError && err.status === 403) {
+        const body = typeof err.body === 'object' && err.body !== null ? err.body as { message?: string } : null;
+        notify('Exam locked', 'warning', body?.message ?? 'Complete the course before taking the final exam.');
+        await loadStatus();
       } else {
         notify('Failed to load exam', 'error');
       }
@@ -326,6 +338,20 @@ export default function ExamPage() {
           20 questions · 30 minutes · Pass mark: 80% · Unlimited retries (24h cooldown after fail)
         </p>
 
+        {(!status.enrolled || !status.eligible) && (
+          <div style={{ borderRadius: 12, padding: '12px 20px', background: 'rgba(245,158,11,0.1)', border: '1px solid rgba(245,158,11,0.25)', marginBottom: 16 }}>
+            <p style={{ color: '#f59e0b', fontWeight: 700, marginBottom: 4 }}>🔒 Exam locked</p>
+            <p style={{ color: 'rgba(255,255,255,0.6)', fontSize: 13, lineHeight: 1.6 }}>
+              {status.lockedReason ?? 'Complete the course before taking the final exam.'}
+            </p>
+            {status.totalLessons > 0 && (
+              <p style={{ color: 'rgba(255,255,255,0.45)', fontSize: 12, marginTop: 6 }}>
+                Progress: {status.completedLessons}/{status.totalLessons} lessons completed
+              </p>
+            )}
+          </div>
+        )}
+
         {status.passed && (
           <div style={{ borderRadius: 12, padding: '12px 20px', background: 'rgba(16,185,129,0.12)', border: '1px solid rgba(16,185,129,0.3)', marginBottom: 16 }}>
             <p style={{ color: '#10b981', fontWeight: 700 }}>✓ You have already passed this exam!</p>
@@ -356,13 +382,13 @@ export default function ExamPage() {
           style={{ flex: 1, padding: '12px', borderRadius: 12, background: 'rgba(255,255,255,0.06)', border: '1px solid rgba(255,255,255,0.1)', color: 'rgba(255,255,255,0.6)', cursor: 'pointer', fontSize: 14 }}>
           Back to Course
         </button>
-        {status.canRetake && (
+        {status.canStart && !status.passed && (
           <button onClick={startExam}
             style={{ flex: 1, padding: '12px', borderRadius: 12, background: 'linear-gradient(135deg,rgba(0,245,255,0.2),rgba(139,92,246,0.2))', border: '1px solid rgba(0,245,255,0.4)', color: '#00f5ff', cursor: 'pointer', fontSize: 14, fontWeight: 700 }}>
             {status.totalAttempts === 0 ? 'Start Exam' : 'Retake Exam'}
           </button>
         )}
-        {status.passed && (
+        {status.passed && status.canStart && (
           <button onClick={startExam}
             style={{ flex: 1, padding: '12px', borderRadius: 12, background: 'rgba(16,185,129,0.1)', border: '1px solid rgba(16,185,129,0.3)', color: '#10b981', cursor: 'pointer', fontSize: 14, fontWeight: 700 }}>
             Retake for Practice

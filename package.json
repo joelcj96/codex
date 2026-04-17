@@ -13,6 +13,10 @@
   "scripts": {
     "dev": "npm run dev --workspaces --if-present",
     "build": "npm run build --workspaces --if-present",
+    "build:web": "npm run build --workspace @elearning/web",
+    "build:api": "npm run build --workspace @elearning/api",
+    "start:api": "npm run start:prod --workspace @elearning/api",
+    "deploy:api": "npm run db:generate --workspace @elearning/api && npm run db:migrate --workspace @elearning/api && npm run start:prod --workspace @elearning/api",
     "test": "npm run test --workspaces --if-present",
     "lint": "npm run lint --workspaces --if-present",
     "format": "prettier --write \"**/*.{ts,tsx,js,json,md}\"",

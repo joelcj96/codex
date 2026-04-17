@@ -101,16 +101,22 @@ enrollmentsRouter.get(
       const { prisma } = await import('../lib/prisma.js');
       const enrollment = await prisma.enrollment.findUnique({
         where: { learnerId_courseId: { learnerId, courseId } },
-        select: { id: true, enrolledAt: true },
+        select: { id: true, enrolledAt: true, completedAt: true },
       });
 
       let nextLessonId: string | null = null;
+      let completedLessons = 0;
+      let totalLessons = 0;
+      let completionPct = 0;
       if (enrollment) {
         const completedRows = await prisma.lessonProgress.findMany({
           where: { learnerId, lesson: { courseId }, completedAt: { not: null } },
           select: { lessonId: true },
         });
         const completedIds = completedRows.map((r: { lessonId: string }) => r.lessonId);
+        completedLessons = completedIds.length;
+        totalLessons = await prisma.lesson.count({ where: { courseId } });
+        completionPct = totalLessons > 0 ? Math.round((completedLessons / totalLessons) * 100) : 0;
         const nextLesson = await prisma.lesson.findFirst({
           where: { courseId, ...(completedIds.length > 0 ? { id: { notIn: completedIds } } : {}) },
           orderBy: { order: 'asc' },
@@ -120,7 +126,15 @@ enrollmentsRouter.get(
       }
 
       res.status(200).json({
-        data: { enrolled: !!enrollment, enrolledAt: enrollment?.enrolledAt ?? null, nextLessonId },
+        data: {
+          enrolled: !!enrollment,
+          enrolledAt: enrollment?.enrolledAt ?? null,
+          completedAt: enrollment?.completedAt ?? null,
+          completionPct,
+          completedLessons,
+          totalLessons,
+          nextLessonId,
+        },
       });
     } catch (err) {
       next(err);

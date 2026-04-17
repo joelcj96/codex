@@ -16,6 +16,25 @@ import { prisma } from '../lib/prisma.js';
 import { logger } from '../lib/logger.js';
 
 const quizRouter = Router();
+const EXAM_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
+type ExamAccessState = {
+  hasExam: boolean;
+  enrolled: boolean;
+  eligible: boolean;
+  canStart: boolean;
+  passed: boolean;
+  totalAttempts: number;
+  bestScore: number | null;
+  cooldownMinutes: number;
+  canRetake: boolean;
+  passMark: number | null;
+  completedLessons: number;
+  totalLessons: number;
+  remainingLessons: number;
+  lockedReason: string | null;
+  examId: string | null;
+};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -47,6 +66,82 @@ function buildFeedback(
 
   const score = Math.round((detailed.filter(d => d.isCorrect).length / questions.length) * 100);
   return { detailed, focusAreas, score };
+}
+
+async function getExamAccessState(courseId: string, learnerId: string): Promise<ExamAccessState> {
+  const [exam, enrollment, totalLessons] = await Promise.all([
+    prisma.courseExam.findUnique({
+      where: { courseId },
+      select: { id: true, passMark: true },
+    }),
+    prisma.enrollment.findUnique({
+      where: { learnerId_courseId: { learnerId, courseId } },
+      select: { id: true },
+    }),
+    prisma.lesson.count({ where: { courseId } }),
+  ]);
+
+  const [completedLessons, attempts] = await Promise.all([
+    enrollment
+      ? prisma.lessonProgress.count({
+          where: {
+            learnerId,
+            lesson: { courseId },
+            completedAt: { not: null },
+          },
+        })
+      : Promise.resolve(0),
+    exam
+      ? prisma.examAttempt.findMany({
+          where: { learnerId, examId: exam.id },
+          orderBy: { createdAt: 'desc' },
+          select: { passed: true, score: true, createdAt: true },
+        })
+      : Promise.resolve([] as Array<{ passed: boolean; score: number; createdAt: Date }>),
+  ]);
+
+  const remainingLessons = Math.max(totalLessons - completedLessons, 0);
+  const passed = attempts.some((attempt) => attempt.passed);
+  const lastAttempt = attempts[0];
+
+  let cooldownMinutes = 0;
+  if (lastAttempt && !lastAttempt.passed) {
+    const cooldownEnd = new Date(lastAttempt.createdAt.getTime() + EXAM_COOLDOWN_MS);
+    if (new Date() < cooldownEnd) {
+      cooldownMinutes = Math.ceil((cooldownEnd.getTime() - Date.now()) / 60000);
+    }
+  }
+
+  let lockedReason: string | null = null;
+  if (!enrollment) {
+    lockedReason = 'Enroll in this course to unlock the final exam.';
+  } else if (totalLessons === 0) {
+    lockedReason = 'This course does not have any lessons to complete yet.';
+  } else if (remainingLessons > 0) {
+    lockedReason = `Complete ${remainingLessons} more lesson${remainingLessons === 1 ? '' : 's'} to unlock the final exam.`;
+  }
+
+  const eligible = Boolean(exam && enrollment && totalLessons > 0 && remainingLessons === 0);
+  const canRetake = eligible && !passed && cooldownMinutes === 0;
+  const canStart = eligible && (passed || cooldownMinutes === 0);
+
+  return {
+    hasExam: Boolean(exam),
+    enrolled: Boolean(enrollment),
+    eligible,
+    canStart,
+    passed,
+    totalAttempts: attempts.length,
+    bestScore: attempts.length > 0 ? Math.max(...attempts.map((attempt) => attempt.score)) : null,
+    cooldownMinutes,
+    canRetake,
+    passMark: exam?.passMark ?? null,
+    completedLessons,
+    totalLessons,
+    remainingLessons,
+    lockedReason,
+    examId: exam?.id ?? null,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -135,23 +230,32 @@ quizRouter.get(
       const { courseId } = req.params as { courseId: string };
       const learnerId = req.user!.sub;
 
-      // Check cooldown — 24h after a failed attempt
-      const lastFail = await prisma.examAttempt.findFirst({
-        where: { learnerId, exam: { courseId }, passed: false },
-        orderBy: { createdAt: 'desc' },
-      });
+      const access = await getExamAccessState(courseId, learnerId);
 
-      if (lastFail) {
-        const cooldownEnd = new Date(lastFail.createdAt.getTime() + 24 * 60 * 60 * 1000);
-        if (new Date() < cooldownEnd) {
-          const minutesLeft = Math.ceil((cooldownEnd.getTime() - Date.now()) / 60000);
-          res.status(429).json({
-            error: 'Cooldown active',
-            minutesLeft,
-            message: `You can retake the exam in ${minutesLeft} minutes.`,
-          });
-          return;
-        }
+      if (!access.hasExam) {
+        res.status(404).json({ error: 'No final exam found for this course' });
+        return;
+      }
+
+      if (!access.enrolled || !access.eligible) {
+        res.status(403).json({
+          error: 'Exam locked',
+          message: access.lockedReason ?? 'Complete the course to unlock the final exam.',
+          completedLessons: access.completedLessons,
+          totalLessons: access.totalLessons,
+          remainingLessons: access.remainingLessons,
+        });
+        return;
+      }
+
+      // Check cooldown — 24h after a failed attempt
+      if (!access.passed && access.cooldownMinutes > 0) {
+        res.status(429).json({
+          error: 'Cooldown active',
+          minutesLeft: access.cooldownMinutes,
+          message: `You can retake the exam in ${access.cooldownMinutes} minutes.`,
+        });
+        return;
       }
 
       const exam = await prisma.courseExam.findUnique({
@@ -202,6 +306,33 @@ quizRouter.post(
       const learnerId = req.user!.sub;
       const answers: number[] = req.body.answers ?? [];
 
+      const access = await getExamAccessState(courseId, learnerId);
+
+      if (!access.hasExam) {
+        res.status(404).json({ error: 'No final exam found for this course' });
+        return;
+      }
+
+      if (!access.enrolled || !access.eligible) {
+        res.status(403).json({
+          error: 'Exam locked',
+          message: access.lockedReason ?? 'Complete the course to unlock the final exam.',
+          completedLessons: access.completedLessons,
+          totalLessons: access.totalLessons,
+          remainingLessons: access.remainingLessons,
+        });
+        return;
+      }
+
+      if (!access.passed && access.cooldownMinutes > 0) {
+        res.status(429).json({
+          error: 'Cooldown active',
+          minutesLeft: access.cooldownMinutes,
+          message: `You can retake the exam in ${access.cooldownMinutes} minutes.`,
+        });
+        return;
+      }
+
       const exam = await prisma.courseExam.findUnique({
         where: { courseId },
         include: {
@@ -222,9 +353,7 @@ quizRouter.post(
       const passed = score >= exam.passMark;
 
       // Count previous attempts
-      const prevAttempts = await prisma.examAttempt.count({
-        where: { learnerId, examId: exam.id },
-      });
+      const prevAttempts = access.totalAttempts;
 
       const attempt = await prisma.examAttempt.create({
         data: {
@@ -284,35 +413,24 @@ quizRouter.get(
     try {
       const { courseId } = req.params as { courseId: string };
       const learnerId = req.user!.sub;
-
-      const exam = await prisma.courseExam.findUnique({ where: { courseId }, select: { id: true, passMark: true } });
-      if (!exam) { res.status(200).json({ data: { hasExam: false } }); return; }
-
-      const attempts = await prisma.examAttempt.findMany({
-        where: { learnerId, examId: exam.id },
-        orderBy: { createdAt: 'desc' },
-      });
-
-      const passed = attempts.some(a => a.passed);
-      const lastAttempt = attempts[0];
-      let cooldownMinutes = 0;
-
-      if (lastAttempt && !lastAttempt.passed) {
-        const cooldownEnd = new Date(lastAttempt.createdAt.getTime() + 24 * 60 * 60 * 1000);
-        if (new Date() < cooldownEnd) {
-          cooldownMinutes = Math.ceil((cooldownEnd.getTime() - Date.now()) / 60000);
-        }
-      }
+      const access = await getExamAccessState(courseId, learnerId);
 
       res.status(200).json({
         data: {
-          hasExam: true,
-          passed,
-          totalAttempts: attempts.length,
-          bestScore: attempts.length > 0 ? Math.max(...attempts.map(a => a.score)) : null,
-          cooldownMinutes,
-          canRetake: !passed && cooldownMinutes === 0,
-          passMark: exam.passMark,
+          hasExam: access.hasExam,
+          enrolled: access.enrolled,
+          eligible: access.eligible,
+          canStart: access.canStart,
+          passed: access.passed,
+          totalAttempts: access.totalAttempts,
+          bestScore: access.bestScore,
+          cooldownMinutes: access.cooldownMinutes,
+          canRetake: access.canRetake,
+          passMark: access.passMark,
+          completedLessons: access.completedLessons,
+          totalLessons: access.totalLessons,
+          remainingLessons: access.remainingLessons,
+          lockedReason: access.lockedReason,
         },
       });
     } catch (err) { next(err); }
