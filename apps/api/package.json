@@ -27,6 +27,7 @@
     "seed": "tsx prisma/seed-career-catalog.ts"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1032.0",
     "@elearning/shared": "*",
     "@prisma/client": "^5.13.0",
     "@types/multer": "^2.1.0",
@@ -36,6 +37,7 @@
     "helmet": "^7.1.0",
     "jsonwebtoken": "^9.0.2",
     "multer": "^2.1.1",
+    "nodemailer": "^8.0.5",
     "openai": "^4.47.1",
     "passport": "^0.7.0",
     "passport-github2": "^0.1.12",
@@ -68,9 +70,3 @@
     "vitest": "^1.6.0"
   }
 }
-
-
-
-
-
-

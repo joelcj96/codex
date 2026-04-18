@@ -39,8 +39,8 @@ import { registerChannelHandlers } from './services/realtime.service.js';
 import { dispatchComebackPromptsBatch } from './services/engagementScheduler.service.js';
 import type { Socket } from 'socket.io';
 
-// Read the port from the environment, defaulting to 4000 for local development
-const PORT = parseInt(process.env['API_PORT'] ?? '4000', 10);
+// Prefer the platform-provided PORT in production, then fall back to API_PORT for local runs.
+const PORT = parseInt(process.env['PORT'] ?? process.env['API_PORT'] ?? '4000', 10);
 
 // Create the fully configured Express application
 const app = createApp();

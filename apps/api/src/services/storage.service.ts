@@ -19,11 +19,14 @@
  *   In development: a placeholder URL that includes the original filename.
  *
  * Environment variables required in production (Req 11.6):
- *   AWS_ACCESS_KEY_ID     — AWS / R2 access key
- *   AWS_SECRET_ACCESS_KEY — AWS / R2 secret key
- *   AWS_REGION            — AWS region (e.g. "us-east-1") or R2 account ID
- *   S3_BUCKET_NAME        — Target bucket name
- *   S3_ENDPOINT           — Optional custom endpoint for Cloudflare R2
+ *   AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY — S3 credentials
+ *   AWS_REGION                               — AWS region (defaults to us-east-1)
+ *   S3_BUCKET_NAME                           — Target bucket name
+ *   S3_ENDPOINT                              — Optional custom endpoint (for R2)
+ *
+ * Compatibility aliases supported for deployment convenience:
+ *   AWS_S3_BUCKET                            — Legacy alias for S3_BUCKET_NAME
+ *   R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_BUCKET
  */
 
 import { logger } from '../lib/logger.js';
@@ -57,6 +60,14 @@ export interface UploadResult {
   key: string;
 }
 
+interface StorageConfig {
+  region: string;
+  bucket: string | undefined;
+  endpoint: string | undefined;
+  accessKeyId: string | undefined;
+  secretAccessKey: string | undefined;
+}
+
 // ---------------------------------------------------------------------------
 // Key generation helper
 // ---------------------------------------------------------------------------
@@ -82,6 +93,44 @@ function generateStorageKey(courseId: string, originalName: string): string {
 
   const timestamp = Date.now();
   return `lessons/${courseId}/${timestamp}-${sanitized}`;
+}
+
+function getStorageConfig(): StorageConfig {
+  const endpoint =
+    process.env['S3_ENDPOINT'] ??
+    (process.env['R2_ACCOUNT_ID']
+      ? `https://${process.env['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com`
+      : undefined);
+
+  return {
+    region: process.env['AWS_REGION'] ?? (endpoint ? 'auto' : 'us-east-1'),
+    bucket:
+      process.env['S3_BUCKET_NAME'] ??
+      process.env['AWS_S3_BUCKET'] ??
+      process.env['R2_BUCKET'],
+    endpoint,
+    accessKeyId: process.env['AWS_ACCESS_KEY_ID'] ?? process.env['R2_ACCESS_KEY_ID'],
+    secretAccessKey:
+      process.env['AWS_SECRET_ACCESS_KEY'] ?? process.env['R2_SECRET_ACCESS_KEY'],
+  };
+}
+
+function buildStorageClientConfig(config: StorageConfig): Record<string, unknown> {
+  const clientConfig: Record<string, unknown> = { region: config.region };
+
+  if (config.endpoint) {
+    clientConfig['endpoint'] = config.endpoint;
+    clientConfig['forcePathStyle'] = true;
+  }
+
+  if (config.accessKeyId && config.secretAccessKey) {
+    clientConfig['credentials'] = {
+      accessKeyId: config.accessKeyId,
+      secretAccessKey: config.secretAccessKey,
+    };
+  }
+
+  return clientConfig;
 }
 
 // ---------------------------------------------------------------------------
@@ -129,29 +178,18 @@ export async function uploadLessonFile(
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const { S3Client, PutObjectCommand } = await import('@aws-sdk/client-s3' as any) as any;
 
-    // Read S3/R2 configuration from environment variables (Req 11.6)
-    const region = process.env['AWS_REGION'] ?? 'us-east-1';
-    const bucket = process.env['S3_BUCKET_NAME'];
-    const endpoint = process.env['S3_ENDPOINT']; // Optional: Cloudflare R2 endpoint
+    const config = getStorageConfig();
 
-    if (!bucket) {
+    if (!config.bucket) {
       throw new Error('S3_BUCKET_NAME environment variable is not set');
     }
 
-    // Build the S3 client — endpoint is only set for Cloudflare R2
-    const clientConfig: Record<string, unknown> = { region };
-    if (endpoint) {
-      clientConfig['endpoint'] = endpoint;
-      // R2 requires path-style URLs
-      clientConfig['forcePathStyle'] = true;
-    }
-
-    const s3 = new S3Client(clientConfig);
+    const s3 = new S3Client(buildStorageClientConfig(config));
 
     // Upload the file buffer to S3/R2
     await s3.send(
       new PutObjectCommand({
-        Bucket: bucket,
+        Bucket: config.bucket,
         Key: key,
         Body: file.buffer,
         ContentType: file.mimeType,
@@ -160,9 +198,9 @@ export async function uploadLessonFile(
     );
 
     // Build the public URL
-    const baseUrl = endpoint
-      ? `${endpoint}/${bucket}` // Cloudflare R2 URL format
-      : `https://${bucket}.s3.${region}.amazonaws.com`; // AWS S3 URL format
+    const baseUrl = config.endpoint
+      ? `${config.endpoint}/${config.bucket}`
+      : `https://${config.bucket}.s3.${config.region}.amazonaws.com`;
 
     const url = `${baseUrl}/${key}`;
 
@@ -208,23 +246,15 @@ export async function deleteLessonFile(key: string): Promise<void> {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const { S3Client, DeleteObjectCommand } = await import('@aws-sdk/client-s3' as any) as any;
 
-    const region = process.env['AWS_REGION'] ?? 'us-east-1';
-    const bucket = process.env['S3_BUCKET_NAME'];
-    const endpoint = process.env['S3_ENDPOINT'];
+    const config = getStorageConfig();
 
-    if (!bucket) {
+    if (!config.bucket) {
       throw new Error('S3_BUCKET_NAME environment variable is not set');
     }
 
-    const clientConfig: Record<string, unknown> = { region };
-    if (endpoint) {
-      clientConfig['endpoint'] = endpoint;
-      clientConfig['forcePathStyle'] = true;
-    }
+    const s3 = new S3Client(buildStorageClientConfig(config));
 
-    const s3 = new S3Client(clientConfig);
-
-    await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+    await s3.send(new DeleteObjectCommand({ Bucket: config.bucket, Key: key }));
 
     logger.info('File deleted from object storage', { key });
   } catch (err) {

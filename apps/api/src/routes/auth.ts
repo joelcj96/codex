@@ -114,13 +114,16 @@ function oauthExchangeKey(code: string): string {
 
 /**
  * Returns the cookie options for the refresh token httpOnly cookie.
- * In production, Secure=true ensures the cookie is only sent over HTTPS.
+ * In production, the frontend and API can live on different domains, so the
+ * refresh cookie must be cross-site compatible.
  */
 function refreshCookieOptions() {
+  const isProduction = process.env['NODE_ENV'] === 'production';
+
   return {
     httpOnly: true,                                    // Not accessible via JS (XSS protection)
-    secure: process.env['NODE_ENV'] === 'production',  // HTTPS only in production
-    sameSite: 'strict' as const,                       // CSRF protection
+    secure: isProduction,                              // HTTPS only in production
+    sameSite: (isProduction ? 'none' : 'strict') as const,
     maxAge: REFRESH_TOKEN_TTL_SECONDS * 1000,          // Convert seconds to milliseconds
     path: '/api/v1/auth',                              // Scope cookie to auth routes only
   };
